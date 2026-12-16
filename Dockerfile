@@ -21,4 +21,6 @@ COPY index.php /var/www/html/index.php
 
 EXPOSE 10000
 
-CMD ["bash", "-c", "sed -i 's/Listen 80/Listen ${PORT:-10000}/' /etc/apache2/ports.conf && apache2-foreground"]
+
+CMD ["bash", "-c", "printf 'Listen %s\\n' \"${PORT:-10000}\" > /etc/apache2/ports.conf && exec apache2-foreground"]
+
