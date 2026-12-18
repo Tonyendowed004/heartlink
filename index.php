@@ -1032,6 +1032,15 @@ function layout_end(): void {
 |--------------------------------------------------------------------------
 */
 
+/* Run page access checks before layout_start() sends HTML. */
+$loginRequiredPages = ['discover', 'chat', 'member_chat', 'profile', 'wallet'];
+if (in_array($page, $loginRequiredPages, true)) {
+    require_login();
+}
+if ($page === 'admin') {
+    require_admin();
+}
+
 layout_start(ucfirst($page), $notice);
 
 /*
