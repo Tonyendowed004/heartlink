@@ -4,8 +4,10 @@ FROM php:8.3-apache
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libcurl4-openssl-dev \
     libonig-dev \
+    ca-certificates \
     && docker-php-ext-install pdo_mysql curl mbstring \
     && a2enmod rewrite headers \
+    && update-ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 ENV APACHE_DOCUMENT_ROOT=/var/www/html
@@ -21,6 +23,4 @@ COPY index.php /var/www/html/index.php
 
 EXPOSE 10000
 
-
 CMD ["bash", "-c", "printf 'Listen %s\\n' \"${PORT:-10000}\" > /etc/apache2/ports.conf && exec apache2-foreground"]
-
