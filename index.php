@@ -460,6 +460,39 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     try {
 
+        if ($action === 'google_complete') {
+            $pending = $_SESSION['pending_google'] ?? null;
+            if (!is_array($pending) || empty($pending['sub']) || empty($pending['email'])) throw new RuntimeException('Your Google sign-in session expired. Please start again.');
+            $dob = (string)($_POST['date_of_birth'] ?? '');
+            $gender = (string)($_POST['gender'] ?? '');
+            if (!$dob || !in_array($gender,['Woman','Man','Non-binary','Prefer not to say'],true)) throw new RuntimeException('Enter your date of birth and choose a gender.');
+            if (strtotime($dob) === false || strtotime($dob) > strtotime('-18 years')) throw new RuntimeException('HeartLink is for adults aged 18 and over.');
+            $name = trim((string)($pending['name'] ?? ''));
+            if (mb_strlen($name) < 2) $name = strstr($pending['email'],'@',true) ?: 'HeartLink member';
+            $pdo->beginTransaction();
+            $q = $pdo->prepare('SELECT id,name,role,status FROM users WHERE email=? FOR UPDATE');
+            $q->execute([$pending['email']]); $u = $q->fetch();
+            if ($u) {
+                if ($u['status'] !== 'active') throw new RuntimeException('This HeartLink account is not active.');
+                $newId = (int)$u['id']; $name = (string)$u['name'];
+            } else {
+                $q = $pdo->prepare('INSERT INTO users(name,email,password_hash,date_of_birth,gender) VALUES(?,?,?,?,?)');
+                $q->execute([$name,$pending['email'],password_hash(bin2hex(random_bytes(32)),PASSWORD_DEFAULT),$dob,$gender]);
+                $newId = (int)$pdo->lastInsertId();
+                $pdo->prepare('INSERT INTO wallets(user_id,coins) VALUES(?,100)')->execute([$newId]);
+                $u = ['role'=>'member'];
+            }
+            $pdo->prepare("INSERT INTO oauth_accounts(provider,provider_subject,user_id,email) VALUES('google',?,?,?)")->execute([$pending['sub'],$newId,$pending['email']]);
+            $pdo->commit();
+            unset($_SESSION['pending_google']);
+            session_regenerate_id(true);
+            $adminEmail = strtolower(trim((string)(getenv('ADMIN_EMAIL') ?: '')));
+            $role = ($adminEmail !== '' && hash_equals($adminEmail,$pending['email'])) ? 'admin' : ($u['role'] ?? 'member');
+            $_SESSION['user'] = ['id'=>$newId,'name'=>$name,'role'=>$role];
+            flash('Welcome to HeartLink. Your Google account is connected.');
+            go('?page=discover');
+        }
+
         /*
         | REGISTER
         */
@@ -1213,6 +1246,9 @@ elseif ($page === 'register') {
 
 <h1>Join HeartLink</h1>
 
+<p><a class="btn" style="display:block;text-align:center" href="?page=google_start">Continue with Google</a></p>
+<p class="muted" style="text-align:center">or register with email</p>
+
 <form method="post">
 
 <input type="hidden" name="csrf" value="' . e(csrf()) . '">
@@ -1253,6 +1289,29 @@ By joining, you agree to follow HeartLink safety rules and community standards.
 }
 
 /*
+| COMPLETE GOOGLE REGISTRATION
+*/
+
+elseif ($page === 'google_complete') {
+    $pending = $_SESSION['pending_google'] ?? null;
+    if (!is_array($pending) || empty($pending['email'])) {
+        echo '<div class="card">Your Google registration session expired. <a href="?page=register">Start again</a>.</div>';
+    } else {
+        echo '<div class="card" style="max-width:520px;margin:auto">
+        <h1>Complete your HeartLink profile</h1>
+        <p>Google verified your email: <strong>' . e($pending['email']) . '</strong></p>
+        <p>HeartLink is for adults aged 18 and over. Complete these details to finish registration.</p>
+        <form method="post">
+        <input type="hidden" name="csrf" value="' . e(csrf()) . '">
+        <input type="hidden" name="action" value="google_complete">
+        <label>Date of birth (18+ only)</label><input type="date" name="date_of_birth" required>
+        <label>Gender</label><select name="gender" required><option value="">Choose</option><option>Woman</option><option>Man</option><option>Non-binary</option><option>Prefer not to say</option></select>
+        <button type="submit">Complete registration</button>
+        </form></div>';
+    }
+}
+
+/*
 | LOGIN
 */
 
@@ -1262,6 +1321,9 @@ elseif ($page === 'login') {
 <div class="card" style="max-width:480px;margin:auto">
 
 <h1>Welcome back</h1>
+
+<p><a class="btn" style="display:block;text-align:center" href="?page=google_start">Continue with Google</a></p>
+<p class="muted" style="text-align:center">or sign in with email</p>
 
 <form method="post">
 
