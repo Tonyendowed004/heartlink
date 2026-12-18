@@ -1372,6 +1372,7 @@ Gift coins:
 
 <p class="muted">
 Buy gift coins or subscribe to HeartLink Premium securely with Paystack. Your account is updated only after payment verification.
+</p>
 
 <h2>Buy gift coins</h2>
 <div class="grid">
@@ -1384,7 +1385,6 @@ Buy gift coins or subscribe to HeartLink Premium securely with Paystack. Your ac
 <div class="card"><h3>Premium Monthly</h3><p class="gold"><strong>₦3,000</strong></p><form method="post"><input type="hidden" name="csrf" value="' . e(csrf()) . '"><input type="hidden" name="action" value="buy_package"><input type="hidden" name="package_code" value="premium_monthly"><button type="submit">Subscribe with Paystack</button></form></div>
 <div class="card"><h3>Premium Yearly</h3><p class="gold"><strong>₦30,000</strong></p><form method="post"><input type="hidden" name="csrf" value="' . e(csrf()) . '"><input type="hidden" name="action" value="buy_package"><input type="hidden" name="package_code" value="premium_yearly"><button type="submit">Subscribe with Paystack</button></form></div>
 </div>
-</p>
 
 <h2>Available gifts</h2>
 
