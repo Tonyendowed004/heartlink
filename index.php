@@ -99,6 +99,50 @@ function go(string $url = '?'): never {
     exit;
 }
 
+
+/* Paystack checkout helpers and package catalogue. */
+function paystack_request(string $method, string $path, ?array $payload = null): array {
+    $secret = getenv('PAYSTACK_SECRET_KEY') ?: '';
+    if ($secret === '') throw new RuntimeException('Paystack is not configured. Please contact support.');
+    $ch = curl_init('https://api.paystack.co' . $path);
+    $headers = ['Authorization: Bearer ' . $secret, 'Content-Type: application/json', 'Accept: application/json'];
+    curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER=>true, CURLOPT_CUSTOMREQUEST=>strtoupper($method), CURLOPT_HTTPHEADER=>$headers, CURLOPT_TIMEOUT=>30]);
+    if ($payload !== null) curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($payload, JSON_THROW_ON_ERROR));
+    $raw = curl_exec($ch);
+    $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $err = curl_error($ch);
+    curl_close($ch);
+    if ($raw === false || $status < 200 || $status >= 300) {
+        error_log('HeartLink Paystack API error: HTTP '.$status.' '.$err);
+        throw new RuntimeException('Unable to contact Paystack. Please try again.');
+    }
+    $data = json_decode($raw, true);
+    if (!is_array($data) || empty($data['status'])) throw new RuntimeException('Paystack did not accept the request.');
+    return $data;
+}
+
+$pdo->exec("CREATE TABLE IF NOT EXISTS payment_transactions (
+ id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+ user_id BIGINT UNSIGNED NOT NULL,
+ reference VARCHAR(120) NOT NULL UNIQUE,
+ package_code VARCHAR(40) NOT NULL,
+ amount_kobo INT UNSIGNED NOT NULL,
+ currency CHAR(3) NOT NULL DEFAULT 'NGN',
+ status ENUM('pending','paid','failed') NOT NULL DEFAULT 'pending',
+ created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+ paid_at DATETIME NULL,
+ INDEX(user_id,status),
+ CONSTRAINT fk_payment_user FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB");
+
+$heartlinkPackages = [
+ 'coins_500'=>['label'=>'500 Gift Coins','amount'=>200000,'coins'=>500],
+ 'coins_1500'=>['label'=>'1,500 Gift Coins','amount'=>500000,'coins'=>1500],
+ 'coins_4000'=>['label'=>'4,000 Gift Coins','amount'=>1200000,'coins'=>4000],
+ 'premium_monthly'=>['label'=>'Premium Monthly','amount'=>300000,'coins'=>0],
+ 'premium_yearly'=>['label'=>'Premium Yearly','amount'=>3000000,'coins'=>0]
+];
+
 /*
 |--------------------------------------------------------------------------
 | AI CONVERSATION
@@ -205,6 +249,73 @@ $page = $_GET['page'] ?? 'home';
 
 $notice = $_SESSION['flash'] ?? '';
 unset($_SESSION['flash']);
+
+/* Paystack return: verify the transaction directly with Paystack before fulfilment. */
+if ($page === 'payment_return') {
+    if (!user()) { flash('Please log in to verify your payment.'); go('?page=login'); }
+    $reference = trim((string)($_GET['reference'] ?? $_GET['trxref'] ?? ''));
+    if ($reference === '' || strlen($reference) > 120) { flash('Invalid payment reference.'); go('?page=wallet'); }
+    try {
+        $q = $pdo->prepare('SELECT * FROM payment_transactions WHERE reference=? AND user_id=? LIMIT 1');
+        $q->execute([$reference, user()['id']]);
+        $tx = $q->fetch();
+        if (!$tx) throw new RuntimeException('HeartLink payment record not found.');
+        if ($tx['status'] === 'paid') { flash('This payment has already been confirmed.'); go('?page=wallet'); }
+        if ($tx['status'] !== 'pending') throw new RuntimeException('This payment is not awaiting confirmation.');
+
+        $verified = paystack_request('GET', '/transaction/verify/' . rawurlencode($reference));
+        $payment = $verified['data'] ?? [];
+        $pkg = $heartlinkPackages[$tx['package_code']] ?? null;
+        $eq = $pdo->prepare('SELECT email FROM users WHERE id=?');
+        $eq->execute([user()['id']]);
+        $accountEmail = (string)$eq->fetchColumn();
+        if (!$pkg ||
+            ($payment['status'] ?? '') !== 'success' ||
+            (int)($payment['amount'] ?? 0) !== (int)$tx['amount_kobo'] ||
+            (int)$tx['amount_kobo'] !== (int)$pkg['amount'] ||
+            strtoupper((string)($payment['currency'] ?? '')) !== 'NGN' ||
+            (string)($payment['reference'] ?? '') !== $reference ||
+            strtolower((string)($payment['customer']['email'] ?? '')) !== strtolower($accountEmail)) {
+            throw new RuntimeException('Payment verification failed. No coins or subscription have been issued.');
+        }
+
+        $pdo->beginTransaction();
+        $lock = $pdo->prepare('SELECT * FROM payment_transactions WHERE reference=? AND user_id=? FOR UPDATE');
+        $lock->execute([$reference, user()['id']]);
+        $locked = $lock->fetch();
+        if (!$locked) throw new RuntimeException('Payment record not found.');
+        if ($locked['status'] === 'paid') {
+            $pdo->commit();
+            flash('This payment has already been confirmed.');
+            go('?page=wallet');
+        }
+        if ($locked['status'] !== 'pending') throw new RuntimeException('Payment was already processed.');
+
+        if ((int)$pkg['coins'] > 0) {
+            $credit = $pdo->prepare('UPDATE wallets SET coins=coins+? WHERE user_id=?');
+            $credit->execute([(int)$pkg['coins'], user()['id']]);
+            if ($credit->rowCount() !== 1) throw new RuntimeException('Wallet credit failed. Contact support with reference ' . $reference);
+        } else {
+            $months = $tx['package_code'] === 'premium_yearly' ? 12 : 1;
+            $active = $pdo->prepare("SELECT MAX(ends_at) FROM subscriptions WHERE user_id=? AND status='active' AND ends_at>UTC_TIMESTAMP()");
+            $active->execute([user()['id']]);
+            $existingEnd = $active->fetchColumn();
+            $start = $existingEnd ? (string)$existingEnd : gmdate('Y-m-d H:i:s');
+            $end = gmdate('Y-m-d H:i:s', strtotime($start . ' +' . $months . ' months'));
+            $pdo->prepare("UPDATE subscriptions SET status='expired' WHERE user_id=? AND status='active' AND ends_at<=UTC_TIMESTAMP()")->execute([user()['id']]);
+            $pdo->prepare("INSERT INTO subscriptions(user_id,plan_code,status,provider_reference,starts_at,ends_at) VALUES(?,?,'active',?,?,?)")
+                ->execute([user()['id'], $tx['package_code'], $reference, $start, $end]);
+        }
+        $pdo->prepare("UPDATE payment_transactions SET status='paid',paid_at=UTC_TIMESTAMP() WHERE id=?")->execute([$locked['id']]);
+        $pdo->commit();
+        flash((int)$pkg['coins'] > 0 ? number_format((int)$pkg['coins']).' gift coins added to your wallet.' : 'HeartLink Premium is now active.');
+    } catch (Throwable $ex) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        error_log('HeartLink Paystack verification: '.$ex->getMessage());
+        flash($ex->getMessage());
+    }
+    go('?page=wallet');
+}
 
 /*
 |--------------------------------------------------------------------------
@@ -330,6 +441,35 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         /*
         | LOGOUT
         */
+
+
+        if ($action === 'buy_package') {
+            require_login();
+            $code = (string)($_POST['package_code'] ?? '');
+            $pkg = $heartlinkPackages[$code] ?? null;
+            if (!$pkg) throw new RuntimeException('Please select a valid package.');
+            $q = $pdo->prepare('SELECT email FROM users WHERE id=?');
+            $q->execute([user()['id']]);
+            $email = (string)$q->fetchColumn();
+            if (!filter_var($email, FILTER_VALIDATE_EMAIL)) throw new RuntimeException('Your account email is invalid.');
+            $reference = 'HL-' . strtoupper(bin2hex(random_bytes(16)));
+            $pdo->prepare("INSERT INTO payment_transactions(user_id,reference,package_code,amount_kobo,currency,status) VALUES(?,?,?,?,'NGN','pending')")
+                ->execute([user()['id'], $reference, $code, $pkg['amount']]);
+            try {
+                $base = rtrim(getenv('APP_URL') ?: 'https://heartlink-l08i.onrender.com', '/');
+                $response = paystack_request('POST', '/transaction/initialize', [
+                    'email'=>$email, 'amount'=>(int)$pkg['amount'], 'currency'=>'NGN',
+                    'reference'=>$reference, 'callback_url'=>$base . '/?page=payment_return',
+                    'metadata'=>['app'=>'HeartLink','user_id'=>(int)user()['id'],'package_code'=>$code]
+                ]);
+                $url = (string)($response['data']['authorization_url'] ?? '');
+                if (!filter_var($url, FILTER_VALIDATE_URL) || !str_starts_with($url, 'https://')) throw new RuntimeException('Paystack did not return a secure checkout URL.');
+                go($url);
+            } catch (Throwable $ex) {
+                $pdo->prepare("UPDATE payment_transactions SET status='failed' WHERE reference=? AND status='pending'")->execute([$reference]);
+                throw $ex;
+            }
+        }
 
         if ($action === 'logout') {
 
@@ -1231,8 +1371,19 @@ Gift coins:
 </p>
 
 <p class="muted">
-Payment checkout is not enabled in this starter.
-Configure a verified Paystack integration before accepting money or issuing coins.
+Buy gift coins or subscribe to HeartLink Premium securely with Paystack. Your account is updated only after payment verification.
+
+<h2>Buy gift coins</h2>
+<div class="grid">
+<div class="card"><h3>500 Gift Coins</h3><p class="gold"><strong>₦2,000</strong></p><form method="post"><input type="hidden" name="csrf" value="' . e(csrf()) . '"><input type="hidden" name="action" value="buy_package"><input type="hidden" name="package_code" value="coins_500"><button type="submit">Pay with Paystack</button></form></div>
+<div class="card"><h3>1,500 Gift Coins</h3><p class="gold"><strong>₦5,000</strong></p><form method="post"><input type="hidden" name="csrf" value="' . e(csrf()) . '"><input type="hidden" name="action" value="buy_package"><input type="hidden" name="package_code" value="coins_1500"><button type="submit">Pay with Paystack</button></form></div>
+<div class="card"><h3>4,000 Gift Coins</h3><p class="gold"><strong>₦12,000</strong></p><form method="post"><input type="hidden" name="csrf" value="' . e(csrf()) . '"><input type="hidden" name="action" value="buy_package"><input type="hidden" name="package_code" value="coins_4000"><button type="submit">Pay with Paystack</button></form></div>
+</div>
+<h2>HeartLink Premium</h2>
+<div class="grid">
+<div class="card"><h3>Premium Monthly</h3><p class="gold"><strong>₦3,000</strong></p><form method="post"><input type="hidden" name="csrf" value="' . e(csrf()) . '"><input type="hidden" name="action" value="buy_package"><input type="hidden" name="package_code" value="premium_monthly"><button type="submit">Subscribe with Paystack</button></form></div>
+<div class="card"><h3>Premium Yearly</h3><p class="gold"><strong>₦30,000</strong></p><form method="post"><input type="hidden" name="csrf" value="' . e(csrf()) . '"><input type="hidden" name="action" value="buy_package"><input type="hidden" name="package_code" value="premium_yearly"><button type="submit">Subscribe with Paystack</button></form></div>
+</div>
 </p>
 
 <h2>Available gifts</h2>
