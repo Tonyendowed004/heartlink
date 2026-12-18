@@ -135,13 +135,55 @@ $pdo->exec("CREATE TABLE IF NOT EXISTS payment_transactions (
  CONSTRAINT fk_payment_user FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB");
 
+/* Real-member conversations are stored separately from AI conversations. */
+$pdo->exec("CREATE TABLE IF NOT EXISTS real_chats (
+ id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+ user_one_id BIGINT UNSIGNED NOT NULL,
+ user_two_id BIGINT UNSIGNED NOT NULL,
+ created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+ UNIQUE KEY uq_real_chat_pair(user_one_id,user_two_id),
+ FOREIGN KEY(user_one_id) REFERENCES users(id) ON DELETE CASCADE,
+ FOREIGN KEY(user_two_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB");
+$pdo->exec("CREATE TABLE IF NOT EXISTS real_messages (
+ id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+ chat_id BIGINT UNSIGNED NOT NULL,
+ sender_id BIGINT UNSIGNED NOT NULL,
+ body TEXT NOT NULL,
+ created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+ FOREIGN KEY(chat_id) REFERENCES real_chats(id) ON DELETE CASCADE,
+ FOREIGN KEY(sender_id) REFERENCES users(id) ON DELETE CASCADE,
+ INDEX idx_real_messages_chat(chat_id,id),
+ INDEX idx_real_messages_sender_date(sender_id,created_at)
+) ENGINE=InnoDB");
+
 $heartlinkPackages = [
  'coins_500'=>['label'=>'500 Gift Coins','amount'=>200000,'coins'=>500],
  'coins_1500'=>['label'=>'1,500 Gift Coins','amount'=>500000,'coins'=>1500],
  'coins_4000'=>['label'=>'4,000 Gift Coins','amount'=>1200000,'coins'=>4000],
- 'premium_monthly'=>['label'=>'Premium Monthly','amount'=>300000,'coins'=>0],
- 'premium_yearly'=>['label'=>'Premium Yearly','amount'=>3000000,'coins'=>0]
+ 'premium_daily'=>['label'=>'Premium Daily','amount'=>30000,'coins'=>0,'days'=>1],
+ 'premium_weekly'=>['label'=>'Premium Weekly','amount'=>100000,'coins'=>0,'days'=>7],
+ 'premium_monthly'=>['label'=>'Premium Monthly','amount'=>300000,'coins'=>0,'days'=>30],
+ 'premium_yearly'=>['label'=>'Premium Annual','amount'=>3000000,'coins'=>0,'days'=>365]
 ];
+
+function active_subscription(PDO $pdo, int $userId): ?array {
+    $q=$pdo->prepare("SELECT plan_code,ends_at FROM subscriptions WHERE user_id=? AND status='active' AND starts_at<=UTC_TIMESTAMP() AND ends_at>UTC_TIMESTAMP() ORDER BY ends_at DESC LIMIT 1");
+    $q->execute([$userId]);
+    $row=$q->fetch();
+    return $row ?: null;
+}
+
+function chat_daily_limit(?array $subscription): int {
+    if (!$subscription) return 10;
+    return match ($subscription['plan_code']) {
+        'premium_daily' => 30,
+        'premium_weekly' => 75,
+        'premium_monthly' => 150,
+        'premium_yearly' => 1000000,
+        default => 10
+    };
+}
 
 /*
 |--------------------------------------------------------------------------
@@ -282,12 +324,13 @@ if ($page === 'payment_return') {
             $credit->execute([(int)$pkg['coins'], user()['id']]);
             if ($credit->rowCount() !== 1) throw new RuntimeException('Wallet credit failed. Contact support with reference ' . $reference);
         } else {
-            $months = $tx['package_code'] === 'premium_yearly' ? 12 : 1;
+            $days = (int)($pkg['days'] ?? 0);
+            if ($days < 1) throw new RuntimeException('Invalid subscription duration.');
             $active = $pdo->prepare("SELECT MAX(ends_at) FROM subscriptions WHERE user_id=? AND status='active' AND ends_at>UTC_TIMESTAMP()");
             $active->execute([user()['id']]);
             $existingEnd = $active->fetchColumn();
             $start = $existingEnd ? (string)$existingEnd : gmdate('Y-m-d H:i:s');
-            $end = gmdate('Y-m-d H:i:s', strtotime($start . ' +' . $months . ' months'));
+            $end = gmdate('Y-m-d H:i:s', strtotime($start . ' +' . $days . ' days'));
             $pdo->prepare("UPDATE subscriptions SET status='expired' WHERE user_id=? AND status='active' AND ends_at<=UTC_TIMESTAMP()")->execute([user()['id']]);
             $pdo->prepare("INSERT INTO subscriptions(user_id,plan_code,status,provider_reference,starts_at,ends_at) VALUES(?,?,'active',?,?,?)")
                 ->execute([user()['id'], $tx['package_code'], $reference, $start, $end]);
@@ -496,6 +539,34 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             flash('Profile saved.');
 
             go('?page=profile');
+        }
+
+        /*
+        | SEND REAL-MEMBER MESSAGE
+        */
+        if ($action === 'send_real_message') {
+            require_login();
+            $recipientId=(int)($_POST['recipient_id'] ?? 0);
+            $message=trim((string)($_POST['message'] ?? ''));
+            if ($recipientId<1 || $recipientId===(int)user()['id']) throw new RuntimeException('Choose a valid member.');
+            if ($message==='' || mb_strlen($message)>1500) throw new RuntimeException('Enter a message up to 1,500 characters.');
+            $member=$pdo->prepare("SELECT id FROM users WHERE id=? AND status='active' AND role='member'");
+            $member->execute([$recipientId]);
+            if (!$member->fetch()) throw new RuntimeException('That member is not available.');
+            $sub=active_subscription($pdo,(int)user()['id']);
+            $limit=chat_daily_limit($sub);
+            $count=$pdo->prepare("SELECT COUNT(*) FROM real_messages WHERE sender_id=? AND created_at>=UTC_DATE() AND created_at<UTC_DATE()+INTERVAL 1 DAY");
+            $count->execute([user()['id']]);
+            $sent=(int)$count->fetchColumn();
+            if ($sent >= $limit) {
+                throw new RuntimeException('You have reached today’s '.$limit.' message limit. Upgrade your membership for more chat messages.');
+            }
+            $one=min((int)user()['id'],$recipientId);
+            $two=max((int)user()['id'],$recipientId);
+            $pdo->prepare("INSERT INTO real_chats(user_one_id,user_two_id) VALUES(?,?) ON DUPLICATE KEY UPDATE id=LAST_INSERT_ID(id)")->execute([$one,$two]);
+            $chatId=(int)$pdo->lastInsertId();
+            $pdo->prepare("INSERT INTO real_messages(chat_id,sender_id,body) VALUES(?,?,?)")->execute([$chatId,user()['id'],$message]);
+            go('?page=member_chat&id='.$recipientId);
         }
 
         /*
@@ -1147,6 +1218,8 @@ Chat with AI
 
 <small>' . e($r['location'] ?? '') . '</small>
 
+<p><a class="btn" href="?page=member_chat&id=' . (int)$r['id'] . '">Message member</a></p>
+
 </article>';
     }
 
@@ -1268,6 +1341,47 @@ required></textarea>
 }
 
 /*
+| REAL MEMBER CHAT
+*/
+elseif ($page === 'member_chat') {
+    require_login();
+    $recipientId=(int)($_GET['id'] ?? 0);
+    $q=$pdo->prepare("SELECT id,name FROM users WHERE id=? AND status='active' AND role='member'");
+    $q->execute([$recipientId]);
+    $recipient=$q->fetch();
+    if (!$recipient || $recipientId===(int)user()['id']) {
+        echo '<p>Member not found.</p>';
+    } else {
+        $one=min((int)user()['id'],$recipientId);
+        $two=max((int)user()['id'],$recipientId);
+        $q=$pdo->prepare("SELECT id FROM real_chats WHERE user_one_id=? AND user_two_id=?");
+        $q->execute([$one,$two]);
+        $chat=$q->fetch();
+        $messages=[];
+        if ($chat) {
+            $q=$pdo->prepare("SELECT m.sender_id,m.body,m.created_at,u.name FROM real_messages m JOIN users u ON u.id=m.sender_id WHERE m.chat_id=? ORDER BY m.id DESC LIMIT 100");
+            $q->execute([$chat['id']]);
+            $messages=array_reverse($q->fetchAll());
+        }
+        $sub=active_subscription($pdo,(int)user()['id']);
+        $limit=chat_daily_limit($sub);
+        $q=$pdo->prepare("SELECT COUNT(*) FROM real_messages WHERE sender_id=? AND created_at>=UTC_DATE() AND created_at<UTC_DATE()+INTERVAL 1 DAY");
+        $q->execute([user()['id']]);
+        $sent=(int)$q->fetchColumn();
+        echo '<div class="chat"><a href="?page=discover">← Discover</a><h1>Chat with '.e($recipient['name']).'</h1><p class="muted">Real HeartLink member · Be respectful. Never share passwords or payment details.</p><div class="card"><p class="muted">Today: '.$sent.' of '.($limit>=1000000?'unlimited':$limit).' messages used · <a href="?page=wallet">Upgrade membership</a></p>';
+        foreach ($messages as $m) {
+            echo '<div class="bubble '.((int)$m['sender_id']===(int)user()['id']?'mine':'theirs').'"><small>'.e($m['name']).' · '.e($m['created_at']).'</small><br>'.nl2br(e($m['body'])).'</div>';
+        }
+        if ($sent >= $limit) {
+            echo '<p class="notice">You have reached your daily message allowance. <a href="?page=wallet">Choose a Premium plan</a> to continue messaging.</p>';
+        } else {
+            echo '<form method="post"><input type="hidden" name="csrf" value="'.e(csrf()).'"><input type="hidden" name="action" value="send_real_message"><input type="hidden" name="recipient_id" value="'.$recipientId.'"><textarea name="message" rows="3" maxlength="1500" placeholder="Write a message..." required></textarea><button type="submit">Send message</button></form>';
+        }
+        echo '</div></div>';
+    }
+}
+
+/*
 | PROFILE
 */
 
@@ -1343,9 +1457,20 @@ elseif ($page === 'wallet') {
     $s->execute([user()['id']]);
 
     $w = $s->fetch();
+    $membership=active_subscription($pdo,(int)user()['id']);
+    $dailyLimit=chat_daily_limit($membership);
+    $membershipName=$membership ? match($membership['plan_code']) {
+        'premium_daily'=>'Daily Premium',
+        'premium_weekly'=>'Weekly Premium',
+        'premium_monthly'=>'Monthly Premium',
+        'premium_yearly'=>'Annual Premium',
+        default=>'Premium'
+    } : 'Free membership';
 
     echo '
 <div class="card">
+<h2>Your membership: <span class="gold">' . e($membershipName) . '</span></h2>
+<p class="muted">' . ($membership ? 'Active until ' . e($membership['ends_at']) : 'You are currently on the free plan.') . ' · Daily real-member text limit: ' . ($dailyLimit>=1000000?'Unlimited':$dailyLimit) . '</p>
 
 <h1>Wallet</h1>
 
@@ -1366,10 +1491,13 @@ Buy gift coins or subscribe to HeartLink Premium securely with Paystack. Your ac
 <div class="card"><h3>1,500 Gift Coins</h3><p class="gold"><strong>₦5,000</strong></p><form method="post"><input type="hidden" name="csrf" value="' . e(csrf()) . '"><input type="hidden" name="action" value="buy_package"><input type="hidden" name="package_code" value="coins_1500"><button type="submit">Pay with Paystack</button></form></div>
 <div class="card"><h3>4,000 Gift Coins</h3><p class="gold"><strong>₦12,000</strong></p><form method="post"><input type="hidden" name="csrf" value="' . e(csrf()) . '"><input type="hidden" name="action" value="buy_package"><input type="hidden" name="package_code" value="coins_4000"><button type="submit">Pay with Paystack</button></form></div>
 </div>
-<h2>HeartLink Premium</h2>
+<h2>HeartLink Premium Chat Membership</h2>
+<p class="muted">Premium plans increase your daily real-member text-message allowance. Your membership starts after Paystack confirms payment. Plans extend any current active membership.</p>
 <div class="grid">
-<div class="card"><h3>Premium Monthly</h3><p class="gold"><strong>₦3,000</strong></p><form method="post"><input type="hidden" name="csrf" value="' . e(csrf()) . '"><input type="hidden" name="action" value="buy_package"><input type="hidden" name="package_code" value="premium_monthly"><button type="submit">Subscribe with Paystack</button></form></div>
-<div class="card"><h3>Premium Yearly</h3><p class="gold"><strong>₦30,000</strong></p><form method="post"><input type="hidden" name="csrf" value="' . e(csrf()) . '"><input type="hidden" name="action" value="buy_package"><input type="hidden" name="package_code" value="premium_yearly"><button type="submit">Subscribe with Paystack</button></form></div>
+<div class="card"><h3>Daily Premium</h3><p class="gold"><strong>₦300 / 1 day</strong></p><p>30 real-member messages daily.</p><form method="post"><input type="hidden" name="csrf" value="' . e(csrf()) . '"><input type="hidden" name="action" value="buy_package"><input type="hidden" name="package_code" value="premium_daily"><button type="submit">Subscribe with Paystack</button></form></div>
+<div class="card"><h3>Weekly Premium</h3><p class="gold"><strong>₦1,000 / 7 days</strong></p><p>75 real-member messages daily.</p><form method="post"><input type="hidden" name="csrf" value="' . e(csrf()) . '"><input type="hidden" name="action" value="buy_package"><input type="hidden" name="package_code" value="premium_weekly"><button type="submit">Subscribe with Paystack</button></form></div>
+<div class="card"><h3>Monthly Premium</h3><p class="gold"><strong>₦3,000 / 30 days</strong></p><p>150 real-member messages daily.</p><form method="post"><input type="hidden" name="csrf" value="' . e(csrf()) . '"><input type="hidden" name="action" value="buy_package"><input type="hidden" name="package_code" value="premium_monthly"><button type="submit">Subscribe with Paystack</button></form></div>
+<div class="card"><h3>Annual Premium</h3><p class="gold"><strong>₦30,000 / 365 days</strong></p><p>Unlimited real-member text messages.</p><form method="post"><input type="hidden" name="csrf" value="' . e(csrf()) . '"><input type="hidden" name="action" value="buy_package"><input type="hidden" name="package_code" value="premium_yearly"><button type="submit">Subscribe with Paystack</button></form></div>
 </div>
 
 <h2>Available gifts</h2>
