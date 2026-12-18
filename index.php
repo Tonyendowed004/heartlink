@@ -173,7 +173,7 @@ function ai_reply(
         return 'AI chat is not configured yet. The administrator must add GROQ_API_KEY in the Render environment.';
     }
 
-    $model = getenv('GROQ_MODEL') ?: 'llama-3.3-70b-versatile';
+    $model = getenv('GROQ_MODEL') ?: 'openai/gpt-oss-20b';
 
     $sys = "You are {$ai['display_name']}, a clearly disclosed AI dating companion on HeartLink. Never claim to be a human or imply you are a real member. Your profile is labelled AI. Be warm, playful, respectful, age-appropriate, and conversational. Do not pressure users for money, intimate images, contact details, or off-platform communication. Do not provide medical, legal, or financial advice. Personality description: {$ai['bio']}. Interests: {$ai['interests']}. Keep replies concise and ask natural follow-up questions.";
 
