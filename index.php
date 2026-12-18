@@ -185,6 +185,18 @@ function chat_daily_limit(?array $subscription): int {
     };
 }
 
+/* AI usage has its own allowance, separate from real-member messaging. */
+function ai_daily_limit(?array $subscription): int {
+    if (!$subscription) return 10;
+    return match ($subscription['plan_code']) {
+        'premium_daily' => 30,
+        'premium_weekly' => 50,
+        'premium_monthly' => 100,
+        'premium_yearly' => 150,
+        default => 10
+    };
+}
+
 /*
 |--------------------------------------------------------------------------
 | AI CONVERSATION
@@ -600,6 +612,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
 
             $pdo->beginTransaction();
+
+            /* Serialize each member's AI sends so simultaneous requests cannot bypass the daily cap. */
+            $userLock = $pdo->prepare('SELECT id FROM users WHERE id=? FOR UPDATE');
+            $userLock->execute([user()['id']]);
+            if (!$userLock->fetch()) throw new RuntimeException('Your account could not be verified.');
+
+            $subscription = active_subscription($pdo, (int)user()['id']);
+            $aiLimit = ai_daily_limit($subscription);
+            $usage = $pdo->prepare("SELECT COUNT(*) FROM ai_messages m INNER JOIN ai_chats c ON c.id=m.chat_id WHERE c.user_id=? AND m.sender_type='user' AND m.created_at>=UTC_DATE() AND m.created_at<UTC_DATE()+INTERVAL 1 DAY");
+            $usage->execute([user()['id']]);
+            $aiSent = (int)$usage->fetchColumn();
+            if ($aiSent >= $aiLimit) {
+                throw new RuntimeException('You have used all '.$aiLimit.' AI messages available today. Your AI allowance resets at midnight UTC. Upgrade your membership for a higher limit.');
+            }
 
             $s = $pdo->prepare(
                 'INSERT INTO ai_chats
@@ -1270,6 +1296,11 @@ elseif ($page === 'chat') {
         $chat = $s->fetch();
 
         $messages = [];
+        $subscription = active_subscription($pdo, (int)user()['id']);
+        $aiLimit = ai_daily_limit($subscription);
+        $usage = $pdo->prepare("SELECT COUNT(*) FROM ai_messages m INNER JOIN ai_chats c ON c.id=m.chat_id WHERE c.user_id=? AND m.sender_type='user' AND m.created_at>=UTC_DATE() AND m.created_at<UTC_DATE()+INTERVAL 1 DAY");
+        $usage->execute([user()['id']]);
+        $aiSent = (int)$usage->fetchColumn();
 
         if ($chat) {
 
@@ -1297,7 +1328,8 @@ elseif ($page === 'chat') {
 You are chatting with an AI personality, not a human member.
 </p>
 
-<div class="card">';
+<div class="card">
+<p class="muted">AI messages today: ' . $aiSent . ' of ' . $aiLimit . ' · Resets at midnight UTC · <a href="?page=wallet">Upgrade membership</a></p>';
 
         foreach ($messages as $m) {
 
