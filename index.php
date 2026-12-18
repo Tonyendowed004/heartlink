@@ -164,6 +164,9 @@ $pdo->exec("CREATE TABLE IF NOT EXISTS real_messages (
  INDEX idx_real_messages_chat(chat_id,id),
  INDEX idx_real_messages_sender_date(sender_id,created_at)
 ) ENGINE=InnoDB");
+/* Audit trail for administrator wallet credits. */
+$pdo->exec("CREATE TABLE IF NOT EXISTS admin_coin_adjustments (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, admin_user_id BIGINT UNSIGNED NOT NULL, member_user_id BIGINT UNSIGNED NOT NULL, coins_added INT UNSIGNED NOT NULL, reason VARCHAR(255) NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, INDEX idx_admin_coin_member(member_user_id,created_at), FOREIGN KEY(admin_user_id) REFERENCES users(id) ON DELETE CASCADE, FOREIGN KEY(member_user_id) REFERENCES users(id) ON DELETE CASCADE) ENGINE=InnoDB");
+
 
 $heartlinkPackages = [
  'coins_500'=>['label'=>'500 Gift Coins','amount'=>200000,'coins'=>500],
@@ -497,6 +500,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         | LOGOUT
         */
 
+
+        /* ADMIN: add gift coins to a member with an audit record. */
+        if ($action === 'admin_add_coins') {
+            require_admin();
+            $memberId = (int)($_POST['member_id'] ?? 0);
+            $coinsToAdd = filter_var($_POST['coins'] ?? null, FILTER_VALIDATE_INT);
+            $reason = trim((string)($_POST['reason'] ?? ''));
+            if ($memberId < 1 || $coinsToAdd === false || $coinsToAdd < 1 || $coinsToAdd > 1000000) throw new RuntimeException('Enter a coin amount between 1 and 1,000,000.');
+            if ($reason === '' || mb_strlen($reason) > 255) throw new RuntimeException('Enter a reason of up to 255 characters.');
+            if ($memberId === (int)user()['id']) throw new RuntimeException('You cannot use this form to credit your own admin account.');
+            $pdo->beginTransaction();
+            $memberCheck = $pdo->prepare("SELECT id FROM users WHERE id=? AND role='member' AND status='active' FOR UPDATE");
+            $memberCheck->execute([$memberId]);
+            if (!$memberCheck->fetch()) throw new RuntimeException('Active member account not found.');
+            $pdo->prepare('INSERT INTO wallets(user_id,coins) VALUES(?,?) ON DUPLICATE KEY UPDATE coins=coins+VALUES(coins)')->execute([$memberId, $coinsToAdd]);
+            $pdo->prepare('INSERT INTO admin_coin_adjustments(admin_user_id,member_user_id,coins_added,reason) VALUES(?,?,?,?)')->execute([user()['id'], $memberId, $coinsToAdd, $reason]);
+            $pdo->commit();
+            flash(number_format($coinsToAdd) . ' gift coins added to member #' . $memberId . '.');
+            go('?page=admin');
+        }
 
         if ($action === 'buy_package') {
             require_login();
@@ -1657,8 +1680,27 @@ elseif ($page === 'admin') {
           <p><strong>About:</strong> ' . nl2br(e($m['bio'] ?? '')) . '</p>
           <p><strong>Interests:</strong> ' . e($m['interests'] ?? 'Not provided') . '</p>
           <p><strong>Gift coin balance:</strong> ' . number_format((int)$m['coins']) . '</p>
+          <form method="post" class="card" style="margin-top:12px">
+            <input type="hidden" name="csrf" value="' . e(csrf()) . '">
+            <input type="hidden" name="action" value="admin_add_coins">
+            <input type="hidden" name="member_id" value="' . (int)$m['id'] . '">
+            <label>Add gift coins</label>
+            <input type="number" name="coins" min="1" max="1000000" step="1" placeholder="Number of coins" required>
+            <label>Reason (recorded in admin history)</label>
+            <input name="reason" maxlength="255" placeholder="e.g. Welcome bonus or promotion" required>
+            <button type="submit">Add coins to this member</button>
+          </form>
           <p><strong>Membership:</strong> ' . e($plan) . ($m['membership_ends'] ? ' · Until ' . e($m['membership_ends']) : '') . '</p>
         </div>';
+    }
+
+    $audit = $pdo->query("SELECT a.coins_added,a.reason,a.created_at,admin.name AS admin_name,member.name AS member_name,member.id AS member_id FROM admin_coin_adjustments a JOIN users admin ON admin.id=a.admin_user_id JOIN users member ON member.id=a.member_user_id ORDER BY a.id DESC LIMIT 30")->fetchAll();
+    echo '<h2>Recent administrator coin credits</h2>';
+    if (!$audit) echo '<p class="muted">No administrator coin credits recorded yet.</p>';
+    else {
+        echo '<div class="card" style="overflow-x:auto"><table><thead><tr><th>Member</th><th>Coins added</th><th>Reason</th><th>Admin</th><th>Date</th></tr></thead><tbody>';
+        foreach ($audit as $entry) echo '<tr><td>' . e($entry['member_name']) . ' (#' . (int)$entry['member_id'] . ')</td><td>' . number_format((int)$entry['coins_added']) . '</td><td>' . e($entry['reason']) . '</td><td>' . e($entry['admin_name']) . '</td><td>' . e($entry['created_at']) . '</td></tr>';
+        echo '</tbody></table></div>';
     }
 
     echo '<div style="display:flex;gap:12px;flex-wrap:wrap;margin:20px 0">';
