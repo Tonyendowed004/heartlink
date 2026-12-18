@@ -164,6 +164,19 @@ $pdo->exec("CREATE TABLE IF NOT EXISTS real_messages (
  INDEX idx_real_messages_chat(chat_id,id),
  INDEX idx_real_messages_sender_date(sender_id,created_at)
 ) ENGINE=InnoDB");
+/* Google OAuth account links. */
+$pdo->exec("CREATE TABLE IF NOT EXISTS oauth_accounts (
+ id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+ provider VARCHAR(30) NOT NULL,
+ provider_subject VARCHAR(191) NOT NULL,
+ user_id BIGINT UNSIGNED NOT NULL,
+ email VARCHAR(190) NOT NULL,
+ created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+ UNIQUE KEY uq_oauth_provider_subject(provider,provider_subject),
+ UNIQUE KEY uq_oauth_user_provider(user_id,provider),
+ FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB");
+
 /* Audit trail for administrator wallet credits. */
 $pdo->exec("CREATE TABLE IF NOT EXISTS admin_coin_adjustments (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, admin_user_id BIGINT UNSIGNED NOT NULL, member_user_id BIGINT UNSIGNED NOT NULL, coins_added INT UNSIGNED NOT NULL, reason VARCHAR(255) NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, INDEX idx_admin_coin_member(member_user_id,created_at), FOREIGN KEY(admin_user_id) REFERENCES users(id) ON DELETE CASCADE, FOREIGN KEY(member_user_id) REFERENCES users(id) ON DELETE CASCADE) ENGINE=InnoDB");
 
@@ -300,6 +313,70 @@ $page = $_GET['page'] ?? 'home';
 
 $notice = $_SESSION['flash'] ?? '';
 unset($_SESSION['flash']);
+
+/* Google OAuth routes run before HTML output. */
+if ($page === 'google_start') {
+    $clientId = getenv('GOOGLE_CLIENT_ID') ?: '';
+    $redirectUri = getenv('GOOGLE_REDIRECT_URI') ?: 'https://heartlink-l08i.onrender.com/?page=google_callback';
+    if ($clientId === '') { flash('Google sign-in is not configured yet.'); go('?page=register'); }
+    $state = bin2hex(random_bytes(32));
+    $_SESSION['google_oauth_state'] = $state;
+    go('https://accounts.google.com/o/oauth2/v2/auth?' . http_build_query([
+        'client_id'=>$clientId,'redirect_uri'=>$redirectUri,'response_type'=>'code',
+        'scope'=>'openid email profile','state'=>$state,'prompt'=>'select_account'
+    ]));
+}
+if ($page === 'google_callback') {
+    $expected = (string)($_SESSION['google_oauth_state'] ?? '');
+    unset($_SESSION['google_oauth_state']);
+    if ($expected === '' || !hash_equals($expected, (string)($_GET['state'] ?? ''))) {
+        flash('Google sign-in could not be verified. Please try again.'); go('?page=login');
+    }
+    if (!empty($_GET['error']) || empty($_GET['code'])) { flash('Google sign-in was cancelled.'); go('?page=login'); }
+    $clientId = getenv('GOOGLE_CLIENT_ID') ?: '';
+    $clientSecret = getenv('GOOGLE_CLIENT_SECRET') ?: '';
+    $redirectUri = getenv('GOOGLE_REDIRECT_URI') ?: 'https://heartlink-l08i.onrender.com/?page=google_callback';
+    try {
+        if ($clientId === '' || $clientSecret === '') throw new RuntimeException('Google sign-in is not configured.');
+        $ch = curl_init('https://oauth2.googleapis.com/token');
+        curl_setopt_array($ch, [CURLOPT_POST=>true,CURLOPT_RETURNTRANSFER=>true,
+            CURLOPT_HTTPHEADER=>['Content-Type: application/x-www-form-urlencoded'],
+            CURLOPT_POSTFIELDS=>http_build_query(['code'=>(string)$_GET['code'],'client_id'=>$clientId,
+            'client_secret'=>$clientSecret,'redirect_uri'=>$redirectUri,'grant_type'=>'authorization_code']),
+            CURLOPT_TIMEOUT=>20]);
+        $raw = curl_exec($ch); $status = (int)curl_getinfo($ch,CURLINFO_HTTP_CODE); curl_close($ch);
+        $token = is_string($raw) ? json_decode($raw,true) : null;
+        if ($status !== 200 || empty($token['access_token'])) throw new RuntimeException('Google token exchange failed.');
+        $ch = curl_init('https://openidconnect.googleapis.com/v1/userinfo');
+        curl_setopt_array($ch,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_HTTPHEADER=>['Authorization: Bearer '.$token['access_token']],CURLOPT_TIMEOUT=>20]);
+        $raw = curl_exec($ch); $status = (int)curl_getinfo($ch,CURLINFO_HTTP_CODE); curl_close($ch);
+        $g = is_string($raw) ? json_decode($raw,true) : null;
+        if ($status !== 200 || !is_array($g) || empty($g['sub']) || empty($g['email']) || empty($g['email_verified'])) throw new RuntimeException('Google did not provide a verified email.');
+        $email = strtolower(trim((string)$g['email']));
+        $q = $pdo->prepare("SELECT u.id,u.name,u.role,u.status FROM oauth_accounts a JOIN users u ON u.id=a.user_id WHERE a.provider='google' AND a.provider_subject=? LIMIT 1");
+        $q->execute([(string)$g['sub']]); $account = $q->fetch();
+        if (!$account) {
+            $q = $pdo->prepare('SELECT id,name,role,status FROM users WHERE email=? LIMIT 1');
+            $q->execute([$email]); $account = $q->fetch();
+            if ($account) {
+                if ($account['status'] !== 'active') throw new RuntimeException('This account is not active.');
+                $pdo->prepare("INSERT INTO oauth_accounts(provider,provider_subject,user_id,email) VALUES('google',?,?,?)")->execute([(string)$g['sub'],(int)$account['id'],$email]);
+            } else {
+                $_SESSION['pending_google'] = ['sub'=>(string)$g['sub'],'email'=>$email,'name'=>mb_substr(trim((string)($g['name'] ?? '')),0,80)];
+                go('?page=google_complete');
+            }
+        }
+        if ($account['status'] !== 'active') throw new RuntimeException('This account is not active.');
+        session_regenerate_id(true);
+        $adminEmail = strtolower(trim((string)(getenv('ADMIN_EMAIL') ?: '')));
+        $role = ($adminEmail !== '' && hash_equals($adminEmail,$email)) ? 'admin' : $account['role'];
+        $_SESSION['user'] = ['id'=>(int)$account['id'],'name'=>$account['name'],'role'=>$role];
+        flash('You are signed in with Google.'); go('?page=discover');
+    } catch (Throwable $ex) {
+        error_log('HeartLink Google OAuth: '.$ex->getMessage());
+        flash($ex->getMessage()); go('?page=login');
+    }
+}
 
 /* Paystack return: verify the transaction directly with Paystack before fulfilment. */
 if ($page === 'payment_return') {
