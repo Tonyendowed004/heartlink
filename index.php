@@ -90,6 +90,14 @@ function require_login(): void {
     }
 }
 
+function require_admin(): void {
+    require_login();
+    if ((user()['role'] ?? '') !== 'admin') {
+        http_response_code(403);
+        exit('Access denied. Administrator permission is required.');
+    }
+}
+
 function flash(string $msg): void {
     $_SESSION['flash'] = $msg;
 }
@@ -470,10 +478,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             session_regenerate_id(true);
 
+            $configuredAdmin = strtolower(trim((string)(getenv('ADMIN_EMAIL') ?: '')));
+            $loginEmail = strtolower(trim((string)($_POST['email'] ?? '')));
+            $sessionRole = ($configuredAdmin !== '' && hash_equals($configuredAdmin, $loginEmail))
+                ? 'admin'
+                : $u['role'];
+
             $_SESSION['user'] = [
                 'id' => (int)$u['id'],
                 'name' => $u['name'],
-                'role' => $u['role']
+                'role' => $sessionRole
             ];
 
             go('?page=discover');
@@ -980,6 +994,7 @@ color:#aaa;
 ' . ($u
     ? '<a href="?page=profile">My profile</a>
        <a href="?page=wallet">Wallet</a>
+       ' . (($u['role'] ?? '') === 'admin' ? '<a href="?page=admin">Admin</a>' : '') . '
 
        <form class="inline" method="post">
        <input type="hidden" name="csrf" value="' . e(csrf()) . '">
@@ -1553,6 +1568,94 @@ Buy gift coins or subscribe to HeartLink Premium securely with Paystack. Your ac
     echo '
 </div>
 </div>';
+}
+
+/*
+| ADMIN USER DIRECTORY
+*/
+
+elseif ($page === 'admin') {
+    require_admin();
+
+    $search = trim((string)($_GET['q'] ?? ''));
+    $pageNo = max(1, (int)($_GET['p'] ?? 1));
+    $perPage = 50;
+    $offset = ($pageNo - 1) * $perPage;
+
+    $where = '';
+    $params = [];
+    if ($search !== '') {
+        $where = ' WHERE u.name LIKE ? OR u.email LIKE ? OR CAST(u.id AS CHAR) LIKE ? ';
+        $term = '%' . $search . '%';
+        $params = [$term, $term, $term];
+    }
+
+    $count = $pdo->prepare('SELECT COUNT(*) FROM users u' . $where);
+    $count->execute($params);
+    $totalUsers = (int)$count->fetchColumn();
+    $totalPages = max(1, (int)ceil($totalUsers / $perPage));
+
+    $sql = "SELECT u.id,u.name,u.email,u.role,u.status,u.gender,u.date_of_birth,
+                   p.headline,p.bio,p.location,p.interests,
+                   COALESCE(w.coins,0) AS coins,
+                   (SELECT s.plan_code FROM subscriptions s
+                    WHERE s.user_id=u.id AND s.status='active'
+                      AND s.starts_at<=UTC_TIMESTAMP() AND s.ends_at>UTC_TIMESTAMP()
+                    ORDER BY s.ends_at DESC LIMIT 1) AS active_plan,
+                   (SELECT s.ends_at FROM subscriptions s
+                    WHERE s.user_id=u.id AND s.status='active'
+                      AND s.starts_at<=UTC_TIMESTAMP() AND s.ends_at>UTC_TIMESTAMP()
+                    ORDER BY s.ends_at DESC LIMIT 1) AS membership_ends
+            FROM users u
+            LEFT JOIN profiles p ON p.user_id=u.id
+            LEFT JOIN wallets w ON w.user_id=u.id
+            {$where}
+            ORDER BY u.id DESC
+            LIMIT {$perPage} OFFSET {$offset}";
+    $list = $pdo->prepare($sql);
+    $list->execute($params);
+    $members = $list->fetchAll();
+
+    echo '<h1>HeartLink Administration</h1>
+    <p class="muted">Member directory and account overview. Passwords and private authentication credentials are never displayed.</p>
+    <div class="grid">
+      <div class="card"><h3>Total registered accounts</h3><p class="gold"><strong>' . number_format($totalUsers) . '</strong></p></div>
+      <div class="card"><h3>Directory page</h3><p class="gold"><strong>' . $pageNo . ' / ' . $totalPages . '</strong></p></div>
+    </div>
+    <form method="get" class="card" style="margin:16px 0">
+      <input type="hidden" name="page" value="admin">
+      <label>Search by member name, email or account ID</label>
+      <input name="q" value="' . e($search) . '" placeholder="Search members...">
+      <button type="submit">Search</button>
+      <a class="btn btn2" href="?page=admin">Clear</a>
+    </form>';
+
+    if (!$members) {
+        echo '<div class="card">No members found.</div>';
+    }
+
+    foreach ($members as $m) {
+        $plan = $m['active_plan'] ? ucfirst(str_replace('_', ' ', (string)$m['active_plan'])) : 'Free';
+        echo '<div class="card" style="margin:12px 0">
+          <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap">
+            <h2>' . e($m['name']) . ' <small>#' . (int)$m['id'] . '</small></h2>
+            <span class="pill">' . e($m['role']) . '</span>
+          </div>
+          <p><strong>Email:</strong> ' . e($m['email']) . '</p>
+          <p><strong>Account status:</strong> ' . e($m['status']) . ' · <strong>Gender:</strong> ' . e($m['gender'] ?? 'Not provided') . ' · <strong>Date of birth:</strong> ' . e($m['date_of_birth'] ?? 'Not provided') . '</p>
+          <p><strong>Location:</strong> ' . e($m['location'] ?? 'Not provided') . '</p>
+          <p><strong>Headline:</strong> ' . e($m['headline'] ?? 'Not provided') . '</p>
+          <p><strong>About:</strong> ' . nl2br(e($m['bio'] ?? '')) . '</p>
+          <p><strong>Interests:</strong> ' . e($m['interests'] ?? 'Not provided') . '</p>
+          <p><strong>Gift coin balance:</strong> ' . number_format((int)$m['coins']) . '</p>
+          <p><strong>Membership:</strong> ' . e($plan) . ($m['membership_ends'] ? ' · Until ' . e($m['membership_ends']) : '') . '</p>
+        </div>';
+    }
+
+    echo '<div style="display:flex;gap:12px;flex-wrap:wrap;margin:20px 0">';
+    if ($pageNo > 1) echo '<a class="btn btn2" href="?page=admin&p=' . ($pageNo-1) . '&q=' . rawurlencode($search) . '">Previous</a>';
+    if ($pageNo < $totalPages) echo '<a class="btn" href="?page=admin&p=' . ($pageNo+1) . '&q=' . rawurlencode($search) . '">Next</a>';
+    echo '</div>';
 }
 
 /*
