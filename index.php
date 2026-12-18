@@ -167,36 +167,27 @@ function ai_reply(
         throw new RuntimeException('AI personality not found.');
     }
 
-    $key = getenv('OPENAI_API_KEY');
+    $key = getenv('GROQ_API_KEY') ?: '';
 
-    if (!$key) {
-        return 'AI chat is not configured yet. The administrator must add OPENAI_API_KEY before AI conversations can start.';
+    if ($key === '') {
+        return 'AI chat is not configured yet. The administrator must add GROQ_API_KEY in the Render environment.';
     }
 
-    $model = getenv('OPENAI_MODEL') ?: 'gpt-4.1-mini';
+    $model = getenv('GROQ_MODEL') ?: 'llama-3.3-70b-versatile';
 
     $sys = "You are {$ai['display_name']}, a clearly disclosed AI dating companion on HeartLink. Never claim to be a human or imply you are a real member. Your profile is labelled AI. Be warm, playful, respectful, age-appropriate, and conversational. Do not pressure users for money, intimate images, contact details, or off-platform communication. Do not provide medical, legal, or financial advice. Personality description: {$ai['bio']}. Interests: {$ai['interests']}. Keep replies concise and ask natural follow-up questions.";
 
     $body = [
         'model' => $model,
-        'input' => [
-            [
-                'role' => 'system',
-                'content' => [
-                    ['type' => 'input_text', 'text' => $sys]
-                ]
-            ],
-            [
-                'role' => 'user',
-                'content' => [
-                    ['type' => 'input_text', 'text' => $message]
-                ]
-            ]
+        'messages' => [
+            ['role' => 'system', 'content' => $sys],
+            ['role' => 'user', 'content' => $message]
         ],
-        'max_output_tokens' => 220
+        'max_tokens' => 220,
+        'temperature' => 0.8
     ];
 
-    $ch = curl_init('https://api.openai.com/v1/responses');
+    $ch = curl_init('https://api.groq.com/openai/v1/chat/completions');
 
     curl_setopt_array($ch, [
         CURLOPT_POST => true,
@@ -205,34 +196,29 @@ function ai_reply(
             'Content-Type: application/json',
             'Authorization: Bearer ' . $key
         ],
-        CURLOPT_POSTFIELDS => json_encode($body),
+        CURLOPT_POSTFIELDS => json_encode($body, JSON_THROW_ON_ERROR),
         CURLOPT_TIMEOUT => 35
     ]);
 
     $raw = curl_exec($ch);
     $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $curlError = curl_error($ch);
     curl_close($ch);
 
     if ($raw === false || $status < 200 || $status >= 300) {
+        error_log('HeartLink Groq API error: HTTP ' . $status . ' ' . $curlError . ' ' . (is_string($raw) ? $raw : ''));
         throw new RuntimeException(
-            'AI provider error. Check API configuration and try again.'
+            'AI service is temporarily unavailable. Please try again later.'
         );
     }
 
     $data = json_decode($raw, true);
-    $out = '';
-
-    foreach (($data['output'] ?? []) as $item) {
-        foreach (($item['content'] ?? []) as $part) {
-            if (($part['type'] ?? '') === 'output_text') {
-                $out .= $part['text'];
-            }
-        }
-    }
+    $out = trim((string)($data['choices'][0]['message']['content'] ?? ''));
 
     if ($out === '') {
+        error_log('HeartLink Groq returned an empty or invalid response.');
         throw new RuntimeException(
-            'The AI service returned an empty response.'
+            'The AI service returned an empty response. Please try again.'
         );
     }
 
